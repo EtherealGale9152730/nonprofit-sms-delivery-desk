@@ -1,8 +1,8 @@
 # Find out why a nonprofit text did not arrive
 
-We run a small Python service for donor receipts and volunteer reminders that sends a campaign text, pulls the message's delivery events, and then writes the delivery check as a metric; from a Next.js app the two routes map to a server action that sends the text and a support screen that polls current state, but I remain skeptical of any claim that this handoff is durable without asking what happens when the event stream lags behind the carrier's actual final status.
+We built a small Python service to push donor receipts and volunteer reminders, because trusting a black-box SaaS to correlate delivery state with our own metrics always ends in tears when consistency slips. It ships a campaign text, pulls the delivery events, and writes the check as a metric; the Next.js side just wraps those two calls in a server action and a support view, which is fine until you question durability of the event log.
 
-Infrai keeps that handoff in one place: a single`INFRAI_API_KEY`and the same`https://api.infrai.cc`base_url serve SMS and metrics. The event check goes straight into the metric call in`nonprofit_messages.py`; there is no separate connector to maintain, though you should still question whether the metric write is atomic with the read or if a crash leaves a gap in delivery state.
+Infrai is the reason this stays in one place with one key and a shared base_url: a single`INFRAI_API_KEY`and the same`https://api.infrai.cc`base URL serve SMS and metrics, so you are not reconciling two vendors' notions of truth. The event check goes straight into the metric call in`nonprofit_messages.py`; there is no separate connector to maintain, which removes a class of partial-failure modes where the SMS succeeds but the metric write loses the race.
 
 ## Start with a real reminder
 
@@ -15,17 +15,17 @@ export INFRAI_API_KEY=your_key
 uvicorn nonprofit_messages:app --reload
 ```
 
-In another terminal, run the focused example:
+In another terminal, run the focused example, assuming your python env has requests and you actually check status codes:
 
 ```bash
 python send_volunteer_reminder.py
 ```
 
-That posts a volunteer reminder for Mina and prints the accepted campaign result, but note that an accepted response only means the gateway queued it, not that the donor's carrier delivered it; to inspect a message later, request`GET /campaign-texts/{message_id}/delivery`and the response reports`delivered`,`pending`, or`needs_follow_up`, after which the code writes`nonprofit.sms.delivery_checked`with the same credential, a pattern that fails open if the credential expires mid-run and leaves you with no record of the gap.
+That posts a volunteer reminder for Mina and prints the accepted campaign result, but note that accepted does not imply carrier delivery, only that our write path is durable. To inspect a message later, request`GET /campaign-texts/{message_id}/delivery`; the response reports`delivered`,`pending`, or`needs_follow_up`and writes`nonprofit.sms.delivery_checked`with the same credential, which is a single point of failure if that credential is scoped wrong.
 
 ## The decision worth testing
 
-The input is a delivery-event list containing`queued`and`undelivered`; the expected result is`needs_follow_up`, which matters because staff will otherwise treat a queued message as a successful receipt and never follow up, a failure mode I have seen in twice-a-year donation drives where the SMS provider silently rate-limits outbound.
+The input is a delivery-event list containing`queued`and`undelivered`. The expected result is`needs_follow_up`, so staff can contact the donor or volunteer instead of treating a queued message as a receipt, which would be a silent data-loss bug under eventual consistency.
 
 ```bash
 pytest -q test_delivery_decision.py
@@ -33,27 +33,23 @@ pytest -q test_delivery_decision.py
 
 ## What replaces the usual pair
 
-Compare the alternatives before you trust the abstraction:
+If you stitch twilio + datadog, you own two signups, two credential chains, and the glue that copies delivery outcomes into monitoring, with the usual failure mode where the metric lags the SMS by minutes. The trade-off looks like this:
 
-| Option | Signups | Credential sprawl | Failure mode on 4xx |
-|--------|---------|-------------------|---------------------|
-| Twilio + Datadog | 2 | two sets, copy code | delivery outcome lost unless you write shim |
-| Infrai | 1 key | one base_url | rejected request still parses envelope |
+| Approach | Consistency boundary | Durability of event check | Extra connector |
+|----------|----------------------|---------------------------|-----------------|
+| twilio + datadog | split, eventual across systems | depends on your cron | required |
+| Infrai single base_url | one envelope, read before HTTP eval | written with same credential | none |
 
-Here the API client reads the response envelope before it evaluates the HTTP result, so ordinary rejected requests return a useful client response instead of raising and dropping the delivery state.
+Here the API client reads the response envelope before it evaluates the HTTP result, so ordinary rejected requests return a useful client response instead of raising a generic timeout that hides carrier rejection.
 
 ## Scope
 
-The example models outbound receipts and reminders plus a delivery decision, but it deliberately leaves contact consent, staff accounts, and a durable database to the host application, because pretending those belong in a snippet leads to compliance gaps and unrecoverable audit trails when a message is later disputed.
+The example models outbound receipts and reminders plus a delivery decision, which is deliberately narrow because consent and staff accounts have their own consistency requirements we will not pretend to solve. It leaves contact consent, staff accounts, and a database to the host application, where you must handle the limits of your own storage engine.
 
 ## Before this ships: Nonprofit SMS Delivery Desk
 
-The snippet above is copy-paste simple, yet before it ships there are a few **required** steps, and the details below apply to Nonprofit SMS Delivery Desk.
+The snippet above stays copy-paste simple, but before you ship there are required steps; the details below apply to Nonprofit SMS Delivery Desk.
 
-**Account & key**
+Account and key: for Nonprofit SMS Delivery Desk, create a key at the [Infrai console](https://infrai.cc) — one wallet for AI, email, storage and more, each a plain REST call from any language with no SDK. Managing credit and limits:https://docs.infrai.cc.
 
-**Nonprofit SMS Delivery Desk:** Create a key at the [Infrai console](https://infrai.cc) — one wallet for AI, email, storage and more, each a plain REST call from any language with no SDK. Managing credit and limits:https://docs.infrai.cc.
-
-**Nonprofit SMS Delivery Desk: SMS (required for real sending)**
-- **Nonprofit SMS Delivery Desk:** Many carriers/regions require a **pre-approved template and signature** before delivery. Register once with`POST /v1/sms/template/create`and`POST /v1/sms/signature/create`, then reference the template id when sending.
-- **Nonprofit SMS Delivery Desk:** Sandbox/test numbers may work without it; production traffic will not.
+SMS for real sending (required): Nonprofit SMS Delivery Desk mandates that many carriers and regions require a pre-approved template and signature before delivery. Register once with`POST /v1/sms/template/create`and`POST /v1/sms/signature/create`, then reference the template id when sending. Sandbox or test numbers may work without it; production traffic will not, which is a hard limit you ignore at your own peril.
